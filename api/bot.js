@@ -5,6 +5,31 @@ import { formatAiAssistantResponse, formatAiRateLimitResponse } from '../utils/a
 const TELEGRAM_API = "https://api.telegram.org";
 const syncedGroups = new Set();
 
+// Anti-spam: consecutive identical messages per (chat, user). Best-effort in-memory
+// state (survives while the serverless instance is warm).
+const REPEAT_LIMIT = 3; // ban on the 4th identical message in a row
+const REPEAT_TTL_MS = 24 * 60 * 60 * 1000;
+const repeatTracker = new Map();
+
+export const normalizeForRepeat = (text) =>
+  String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+// Records a message and returns { count, messageIds } for the current streak of
+// identical messages by this user in this chat. A different message resets it.
+export const trackRepeat = (chatId, userId, text, messageId, now = Date.now()) => {
+  const key = `${chatId}:${userId}`;
+  const norm = normalizeForRepeat(text);
+  if (repeatTracker.size > 5000) {
+    for (const [k, v] of repeatTracker) if (now - v.ts > REPEAT_TTL_MS) repeatTracker.delete(k);
+  }
+  const prev = repeatTracker.get(key);
+  const entry = prev && prev.norm === norm && now - prev.ts < REPEAT_TTL_MS
+    ? { norm, count: prev.count + 1, ids: [...prev.ids, messageId].slice(-20), ts: now }
+    : { norm, count: 1, ids: [messageId], ts: now };
+  repeatTracker.set(key, entry);
+  return { count: entry.count, messageIds: entry.ids };
+};
+
 export default async function handler(req, res) {
   // Use Environment Variables for credentials
   const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -315,6 +340,10 @@ Set is_spam to true ONLY if confidence is "high". For anything uncertain, set is
     const text = msg.text;
     log(`[Scraper] Processing group message: "${text.substring(0, 100)}..."`);
 
+    const repeat = msg.from && msg.from.id && normalizeForRepeat(text).length >= 10
+      ? trackRepeat(msg.chat.id, msg.from.id, text, msg.message_id)
+      : { count: 0, messageIds: [] };
+
     // Set active reading/scraping reaction instantly
     await safeSetReaction(msg.chat.id, msg.message_id, '👀');
 
@@ -325,6 +354,19 @@ Set is_spam to true ONLY if confidence is "high". For anything uncertain, set is
         log('[Scraper] Message is not a valid ride announcement or is missing required fields.');
         // Clear reaction if it's not a ride announcement
         await safeSetReaction(msg.chat.id, msg.message_id, '');
+
+        // Same non-ride message posted more than REPEAT_LIMIT times in a row -> ban
+        if (repeat.count > REPEAT_LIMIT) {
+          log(`[Spam] User ${msg.from.id} repeated the same message ${repeat.count} times in a row`);
+          await safeBanMember(msg.chat.id, msg.from.id);
+          for (const id of repeat.messageIds) await safeDeleteMessage(msg.chat.id, id);
+          const userName = escapeHtml(msg.from.first_name || msg.from.username || 'Пользователь');
+          await safeSendMessage({
+            chat_id: msg.chat.id,
+            text: `🚫 Пользователь ${userName} заблокирован за многократную публикацию одной и той же рекламы.`
+          });
+          return;
+        }
 
         // Check if the message is spam/fraud
         if (text && msg.from && msg.from.id) {
